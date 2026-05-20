@@ -1,0 +1,29 @@
+basic:
+  filename: "calls.csv"
+
+date_range:
+  date_from: "2026-05-01"  # INCLUSIVE
+  date_to: "2026-05-03"     # NOT INCLUSIVE
+
+schedule:
+  enabled: false
+  type: "twice a day"  # twice a day, daily, weekly, monthly
+  run_time: "23:30"  # ЧЧ:ММ
+
+download:
+  output_folder: "uis_call_records"  
+  filename_format: "{date}_{time}_call_{call_id}.mp3"
+  delay_between_downloads: 1
+
+filters:
+  call_types:
+    "in"     # входящие
+    #"out"    # исходящие
+    # - "missed" # пропущенные
+
+datasphere:
+  bucket_name: "mcp-data"
+  dataset_prefix: "calls"
+
+whisper:
+  model_size: 'large'

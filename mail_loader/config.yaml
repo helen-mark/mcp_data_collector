@@ -1,0 +1,23 @@
+basic:
+  filename: "emails.csv"
+email_filter:
+  last_day: "01.01.2025"
+  days_back: 1
+  folders: ["INBOX"]
+  include_attachments: false
+  batch_size_days: 5  # Process 5 days at a time
+  save_backup_json: false
+  
+datasphere:
+  bucket_name: "mcp-data"
+  dataset_prefix: "mail"
+  
+schedule:
+  enabled: false
+  time: "12:16"
+  frequency: "twice a day"  # daily, weekly, monthly
+  
+output:
+  format: "json"  # json, csv, parquet
+  compression: "gzip"  # None, gzip, zip
+  encoding: "utf-8"
