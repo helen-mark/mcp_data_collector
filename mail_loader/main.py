@@ -42,7 +42,6 @@ class EmailCollector:
         self.filter_config = config.get("email_filter")
         
         try:
-            # Пробуем сначала современный способ
             self._connect_modern(imap_config)
         except Exception as e:
             logging.warning(f"Современное подключение не удалось: {e}. Пробуем устаревший режим...")
@@ -72,7 +71,7 @@ class EmailCollector:
         self._temp_start = temp_start
         self._temp_end = temp_end
     
-    def get_date_range(self) -> tuple[Optional[datetime], Optional[datetime]]:
+    def get_date_range_old(self) -> tuple[Optional[datetime], Optional[datetime]]:
         if hasattr(self, '_temp_start') and self._temp_start:
             return self._temp_start, self._temp_end
         
@@ -162,20 +161,16 @@ class EmailCollector:
             if not line:
                 continue
                 
-            # Проверяем, есть ли в строке трекинговые ключевые слова
             if any(keyword in line.lower() for keyword in tracking_keywords):
                 continue
                 
-            # Если строка слишком длинная и похожа на ссылку
             if len(line) > 100 and ('http' in line or 'https' in line or '.ru' in line):
                 continue
                 
             clean_lines.append(line)
         
-        # 5. Собираем обратно
         text = '\n'.join(clean_lines)
         
-        # 6. Финальная чистка пробелов
         text = re.sub(r'\s+', ' ', text)
         text = re.sub(r'\n\s*\n', '\n\n', text)
         
@@ -302,31 +297,6 @@ class EmailCollector:
         
         return df
     
-    def filter_and_clean_emails(self, df):        
-        if df.empty:
-            return df
-
-        auto_patterns = ['автоответ', 'autoreply', 'out of office']
-        df = df[~df['subject'].str.contains('|'.join(auto_patterns), case=False, na=False)]
-        
-        robot_patterns = ['no-reply', 'donotreply', 'noreply', 'robot', '@mailer']
-        df = df[~df['from'].str.contains('|'.join(robot_patterns), case=False, na=False)]
-        
-        internal_patterns = ['@bleskincare', '@elisrus']
-        df = df[~df['from'].str.contains('|'.join(internal_patterns), case=False, na=False)]
-
-        # Now remove duplicates which differ only by is_read status: 
-        #combined_df = pd.concat([existing_df, df_str], ignore_index=True)
-        #print('before sort and drop\n', df)
-        df = df.sort_values(
-                ['is_read'],
-                ascending=[False]
-        ).drop_duplicates(subset=['body'], keep='first', ignore_index=True)
-        #print('after sort and drop\n', df)
-
-        return df.sort_values('date', ascending=False)
-    
-
     def update_emails(self, df) -> pd.DataFrame:
         all_emails = []
         
@@ -341,45 +311,106 @@ class EmailCollector:
         
         logging.info(f"Fetching emails from {date_range_str}")
         
+        # Получаем основные письма за период
         for folder in folders:
-            try:
                 folder_emails = self._fetch_from_folder_with_criteria(folder, search_criteria)
                 all_emails.extend(folder_emails)
                 logging.info(f"Fetched {len(folder_emails)} emails from {folder} for period {date_range_str}")
-            except Exception as e:
-                logging.error(f"Error fetching from folder {folder}: {e}")
 
-        print(df['is_read'].unique())
-        previously_unread = df[~df['is_read']]
-        try:
-            dates_unread = pd.to_datetime(previously_unread['date'].str[1:11]).unique()
-        except Exception as e:
-            print(e)
-        logging.info(f'Have {len(dates_unread)} days with unread mail in the initial df')
-
-        for dt in dates_unread:
-            criteria = []
-
-            start_str = dt.strftime("%d-%b-%Y")
-            next_day = dt + timedelta(days=1) # not inclusive date
-            end_str = next_day.strftime("%d-%b-%Y")
-            
-            criteria.append(f'(SINCE {start_str})')
-            criteria.append(f'(BEFORE {end_str})')
-            criteria = ' '.join(criteria)
-
-            for folder in folders:
-                try:
-                    folder_emails = self._fetch_from_folder_with_criteria(folder, criteria)
-                    all_emails.extend(folder_emails)
-                    logging.info(f"Fetched {len(folder_emails)} emails from {folder} for period {dt}")
-                    print(pd.DataFrame(all_emails))
-                except Exception as e:
-                    logging.error(f"Error fetching from folder {folder}: {e}")
         
-        df['date'] = pd.to_datetime(df['date'])
-        df = pd.concat([df, pd.DataFrame(all_emails)], ignore_index=True)
+        # Находим непрочитанные письма в существующем DataFrame
+        previously_unread = df[df['is_read'] == False].copy()  # Используем булево сравнение
+        
+        if not previously_unread.empty:
+            logging.info(f'Have {len(previously_unread)} unread emails in the initial df')
+            
+            # Получаем уникальные даты непрочитанных писем
+            dates_unread = pd.to_datetime(
+                previously_unread['date'], 
+                utc=True
+            ).dt.date.unique()
+            
+            logging.info(f'Unread emails found for dates: {dates_unread}')
+            
+            # Для каждой даты с непрочитанными письмами получаем свежие данные
+            for dt in dates_unread:
+                criteria = []
+                start_str = dt.strftime("%d-%b-%Y")
+                next_day = dt + timedelta(days=1)
+                end_str = next_day.strftime("%d-%b-%Y")
+                
+                criteria.append(f'(SINCE {start_str})')
+                criteria.append(f'(BEFORE {end_str})')
+                criteria = ' '.join(criteria)
+                
+                for folder in folders:
+                    try:
+                        folder_emails = self._fetch_from_folder_with_criteria(folder, criteria)
+                        all_emails.extend(folder_emails)
+                        logging.info(f"Fetched {len(folder_emails)} emails from {folder} for date {dt}")
+                    except Exception as e:
+                        logging.error(f"Error fetching from folder {folder}: {e}")
+        
+        if all_emails:
+            new_df = pd.DataFrame(all_emails)
+            new_df['date'] = pd.to_datetime(new_df['date'], utc=True)
+            
+            df['date'] = pd.to_datetime(df['date'], utc=True)
+            
+            if 'message_id' in df.columns and 'message_id' in new_df.columns:
+                new_status = dict(zip(new_df['message_id'], new_df['is_read']))
+                
+                for idx, row in df.iterrows():
+                    msg_id = row['message_id']
+                    if msg_id in new_status:
+                        df.at[idx, 'is_read'] = new_status[msg_id]
+                
+                existing_ids = set(df['message_id'].dropna())
+                new_emails = new_df[~new_df['message_id'].isin(existing_ids)]
+                
+                if not new_emails.empty:
+                    logging.info(f"Adding {len(new_emails)} new emails")
+                    df = pd.concat([df, new_emails], ignore_index=True)
+                else:
+                    logging.info("No new emails to add")
+            else:
+                df = pd.concat([df, new_df], ignore_index=True)
+        
         return df
+
+    def filter_and_clean_emails(self, df):        
+        if df.empty:
+            return df
+
+        # Фильтруем автоответы
+        auto_patterns = ['автоответ', 'autoreply', 'out of office']
+        df = df[~df['subject'].str.contains('|'.join(auto_patterns), case=False, na=False)]
+        
+        # Фильтруем роботов
+        robot_patterns = ['no-reply', 'donotreply', 'noreply', 'robot', '@mailer']
+        df = df[~df['from'].str.contains('|'.join(robot_patterns), case=False, na=False)]
+        
+        # Фильтруем внутренние адреса
+        internal_patterns = ['@bleskincare', '@elisrus']
+        df = df[~df['from'].str.contains('|'.join(internal_patterns), case=False, na=False)]
+
+        # Удаляем дубликаты, сохраняя прочитанные версии
+        if 'message_id' in df.columns:
+            # Сортируем так, чтобы прочитанные были первыми
+            df = df.sort_values(
+                ['message_id', 'is_read'],
+                ascending=[True, False]  # False first for is_read (True > False)
+            ).drop_duplicates(subset=['message_id'], keep='first', ignore_index=True)
+        else:
+            # Запасной вариант по body
+            df = df.sort_values(
+                ['is_read'],
+                ascending=[False]  # Прочитанные первыми
+            ).drop_duplicates(subset=['body'], keep='first', ignore_index=True)
+        
+        logging.info(f"After filtering: {len(df)} emails remain")
+        
+        return df.sort_values('date', ascending=False)
 
     def _fetch_from_folder_with_criteria(self, folder: str, search_criteria: str) -> List[Dict]:
         self.imap.select(folder)
@@ -566,7 +597,7 @@ class EmailCollector:
             
             if file_exists:
                 #existing_df = pd.read_excel(filename, sheet_name=sheet_name, dtype=str)
-                combined_df = df_str.sort_values('date', ascending=True)
+                combined_df = df_str.sort_values('date', ascending=False)
 
                 with pd.ExcelWriter(filename, engine='openpyxl', mode='w') as writer:
                     combined_df.to_excel(writer, 
@@ -632,73 +663,172 @@ class EmailCollector:
             print(f" Ошибка Excel: {e}")
             return False
         
+    def get_date_range(self) -> tuple[Optional[datetime], Optional[datetime]]:
+        if hasattr(self, '_temp_start') and self._temp_start:
+            return self._temp_start, self._temp_end
+        
+        filter_config = self.config.get('email_filter')
+        schedule_config = self.config.get('schedule')
+
+        if schedule_config.get('enabled', False):
+            freq = schedule_config.get('frequency')
+            if freq == 'twice a day':
+                days_back = 1
+            elif freq == 'daily':
+                days_back = 1
+            elif freq == 'weekly':
+                days_back = 7
+            elif freq == 'monthly':
+                days_back = 30
+            else:
+                logging.warning(f'Unknown frequency: {freq}, using default 1 day')
+                days_back = 1
+            
+            end_date = datetime.now()
+            start_date = end_date - timedelta(days=days_back)
+        else:
+            last_day_str = filter_config.get('last_day')
+            days_back = filter_config.get('days_back', 1)
+            
+            if last_day_str and last_day_str.strip():
+                try:
+                    end_date = datetime.strptime(last_day_str, "%d.%m.%Y")
+                    start_date = end_date - timedelta(days=days_back - 1)
+                except ValueError as e:
+                    raise ValueError(f"Invalid last_day format. Expected DD.MM.YYYY, got: {last_day_str}")
+            else:
+                end_date = datetime.now()
+                start_date = end_date - timedelta(days=days_back)
+        
+        start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_date = end_date.replace(hour=23, minute=59, second=59, microsecond=999999)
+        
+        logging.info(f"Date range calculated: {start_date.strftime('%d.%m.%Y %H:%M:%S')} to {end_date.strftime('%d.%m.%Y %H:%M:%S')}")
+        
+        return start_date, end_date
+
     def collect_and_upload_batched(self):
         try:
-            start_date, end_date = self.get_date_range()
             filter_config = self.config.get('email_filter')
+            schedule_config = self.config.get('schedule')
+            
+            if schedule_config.get('enabled', False):
+                freq = schedule_config.get('frequency')
+                if freq == 'twice a day' or freq == 'daily':
+                    days_back = 1
+                elif freq == 'weekly':
+                    days_back = 7
+                elif freq == 'monthly':
+                    days_back = 30
+                else:
+                    days_back = 1
+                
+                end_date = datetime.now()
+                start_date = end_date - timedelta(days=days_back)
+            else:
+                last_day_str = filter_config.get('last_day')
+                days_back = filter_config.get('days_back', 1)
+                
+                if last_day_str and last_day_str.strip():
+                    end_date = datetime.strptime(last_day_str, "%d.%m.%Y")
+                    start_date = end_date - timedelta(days=days_back - 1)
+                else:
+                    end_date = datetime.now()
+                    start_date = end_date - timedelta(days=days_back)
+            
+            start_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+            end_date = end_date.replace(hour=23, minute=59, second=59, microsecond=999999)
+            
             batch_size = filter_config.get('batch_size_days', 5)
             
-            logging.info(f" Starting email collection from {start_date.strftime('%d.%m.%Y')} to {end_date.strftime('%d.%m.%Y')}")
-            logging.info(f" Batch size: {batch_size} days")
+            logging.info(f"Starting email collection from {start_date.strftime('%d.%m.%Y')} to {end_date.strftime('%d.%m.%Y')}")
+            logging.info(f"Total days to process: {(end_date - start_date).days + 1}")
+            logging.info(f"Batch size: {batch_size} days")
                         
             total_days = (end_date - start_date).days + 1
             num_batches = (total_days + batch_size - 1) // batch_size
-            logging.info(f" Will process in {num_batches} batches")
+            logging.info(f"Will process in {num_batches} batches")
             
-            all_emails_count = 0
+            excel_file = self.config.get("basic").get("filename")
+            if os.path.exists(excel_file):
+                logging.info(f"Loading existing data from {excel_file}")
+                df = pd.read_excel(excel_file)
+                logging.info(f"Loaded {len(df)} existing records")
+            else:
+                logging.info(f"No existing file found, starting fresh")
+                df = pd.DataFrame()
+            
             current_start = start_date
-            df = pd.read_excel('emails.xlsx')
             
             for batch_num in range(num_batches):
                 batch_end = min(current_start + timedelta(days=batch_size - 1), end_date)
                 
-                logging.info(f"\n Batch {batch_num + 1}/{num_batches}: {current_start.strftime('%d.%m.%Y')} to {batch_end.strftime('%d.%m.%Y')}")
+                logging.info(f"\n{'='*50}")
+                logging.info(f"Batch {batch_num + 1}/{num_batches}: {current_start.strftime('%d.%m.%Y')} to {batch_end.strftime('%d.%m.%Y')}")
                 
                 self.set_temp_date_range(current_start, batch_end)
                 
-                batch_df = self.update_emails(df)
+                # ВАЖНО: df содержит все предыдущие данные и обновляется каждый батч
+                df = self.update_emails(df)
                 
-                if not batch_df.empty:
-                    #print(batch_df)
-                    batch_df = self.filter_and_clean_emails(batch_df)
-                    #print('after clean\n', batch_df)
-                    all_emails_count += len(batch_df)
+                if not df.empty:
+                    df = self.filter_and_clean_emails(df)
                     
-                    self.save_to_excel_safe(batch_df, 'emails.xlsx')
-
-                    logging.info(f" Batch {batch_num + 1} complete: {len(batch_df)} emails")
+                    logging.info(f"Total records after batch {batch_num + 1}: {len(df)}")
+                    
+                    self.save_to_excel_safe(df, excel_file)
+                    
+                    logging.info(f"Batch {batch_num + 1} saved. Total emails: {len(df)}")
                 else:
-                    logging.info(f" No emails in batch {batch_num + 1}")
+                    logging.info(f"No emails in batch {batch_num + 1}")
                 
                 current_start = batch_end + timedelta(days=1)
                 
                 if batch_num < num_batches - 1:
+                    logging.info(f"Waiting 3 seconds before next batch...")
                     time.sleep(3)
             
             self.close()
             
-            logging.info(f"\n{'='*50}")
-            logging.info(f" COMPLETE! Total emails: {all_emails_count}")
-            logging.info(f" Saved to: emails.xlsx")
+            if not df.empty and 'date' in df.columns:
+                dates = pd.to_datetime(df['date'], errors='coerce')
+                unique_dates = dates.dt.date.dropna().unique()
+                logging.info(f"\n{'='*50}")
+                logging.info(f"COLLECTION COMPLETE!")
+                logging.info(f"Total emails: {len(df)}")
+                logging.info(f"Unique dates: {len(unique_dates)}")
+                logging.info(f"Date range: {dates.min().strftime('%d.%m.%Y')} - {dates.max().strftime('%d.%m.%Y')}")
+                logging.info(f"Saved to: {excel_file}")
             
-            if all_emails_count > 0:
-                fid = self.os_credentials.get('folder_id')
-                api_key = self.os_credentials.get('api_key')
-                access_key_id = self.os_credentials.get('static_access_key_id')
-                static_access_key_secret = self.os_credentials.get('static_access_key_secret')
-                bucket_name = self.config.get('datasphere').get('bucket_name')
+            if not df.empty and self.config.get('datasphere'):
+                try:
+                    fid = self.os_credentials.get('folder_id')
+                    api_key = self.os_credentials.get('api_key')
+                    access_key_id = self.os_credentials.get('static_access_key_id')
+                    static_access_key_secret = self.os_credentials.get('static_access_key_secret')
+                    bucket_name = self.config.get('datasphere').get('bucket_name')
 
-                uploader = DataSphereUploader(folder_id=fid, api_key=api_key, access_key_id=access_key_id, access_secret_key=static_access_key_secret, bucket_name=bucket_name)
-                result = uploader.upload_dataset(df, self.config.get('datasphere').get('dataset_prefix', 'mail'))
-                
-                print(f"Uploaded {len(df)} emails at {datetime.now()}")
+                    uploader = DataSphereUploader(
+                        folder_id=fid, 
+                        api_key=api_key, 
+                        access_key_id=access_key_id, 
+                        access_secret_key=static_access_key_secret, 
+                        bucket_name=bucket_name
+                    )
+                    
+                    dataset_prefix = self.config.get('datasphere').get('dataset_prefix', 'mail')
+                    result = uploader.upload_dataset(df, dataset_prefix)
+                    
+                    logging.info(f"Successfully uploaded {len(df)} emails to DataSphere at {datetime.now()}")
+                except Exception as e:
+                    logging.error(f"Failed to upload to DataSphere: {e}", exc_info=True)
             
         except Exception as e:
-            logging.error(f" Error in collect_and_upload: {e}", exc_info=True)
-            logging.info("Progress saved in emails.xlsx")
+            logging.error(f"Error in collect_and_upload_batched: {e}", exc_info=True)
+            logging.info("Progress saved in Excel file")
         
     def collect_and_upload(self):       
-            start_date, end_date = self.config.get_date_range()
+            start_date, end_date = self.get_date_range()
             if start_date and end_date:
                 logging.info(f"Fetching emails from {start_date.strftime('%d.%m.%Y')} to {end_date.strftime('%d.%m.%Y')}")
             else:
@@ -715,10 +845,10 @@ class EmailCollector:
             api_key = self.os_credentials.get('api_key')
             access_key_id = self.os_credentials.get('static_access_key_id')
             static_access_key_secret = self.os_credentials.get('static_access_key_secret')
-            bucket_name = self.config.get_datasphere_config().get('bucket_name')
+            bucket_name = self.config.get("datasphere").get('bucket_name')
 
             uploader = DataSphereUploader(folder_id=fid, api_key=api_key, access_key_id=access_key_id, access_secret_key=static_access_key_secret, bucket_name=bucket_name)
-            result = uploader.upload_dataset(df, self.config.get_datasphere_config().get('dataset_prefix', 'mail'))
+            result = uploader.upload_dataset(df, self.config.get("datasphere").get('dataset_prefix'))
             
             print(f"Uploaded {len(df)} emails at {datetime.now()}")
 
